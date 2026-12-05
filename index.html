@@ -317,6 +317,8 @@
   <script>
     const API = "https://elfasales-production.up.railway.app";
     let products = [];
+    let catalogLoaded = false, catalogFailed = false, productsFlight = null;
+    let checkoutBusy = false, pendingOrder = null;
     let city = "reutlingen";
     let orderCity = "reutlingen";
     let flavor = "all";
@@ -346,10 +348,41 @@
         : `<img alt="" style="background:#243246">`;
     }
 
+    async function fetchTimed(url, options = {}, timeout = 12000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        const data = await res.json().catch(err => { if (res.ok) throw err; return {}; });
+        return { res, data };
+      } finally { clearTimeout(timer); }
+    }
     async function loadProducts() {
-      const res = await fetch(API + "/api/products");
-      if (!res.ok) throw new Error("api");
-      products = await res.json();
+      if (productsFlight) return productsFlight;
+      productsFlight = (async () => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const { res, data } = await fetchTimed(API + "/api/products");
+            if (!res.ok) {
+              const err = Error("api"); err.permanent = res.status < 500 && res.status !== 429; throw err;
+            }
+            if (!Array.isArray(data) || data.some(p => !p || typeof p.id !== "string" || typeof p.name !== "string")) {
+              const err = Error("invalid catalog"); err.permanent = true; throw err;
+            }
+            products = data; catalogLoaded = true; catalogFailed = false; return true;
+          } catch (err) {
+            if (err.permanent || attempt === 2) { catalogFailed = true; return false; }
+            await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)));
+          }
+        }
+        return false;
+      })();
+      try { return await productsFlight; } finally { productsFlight = null; }
+    }
+    function cartLocked() { return checkoutBusy || !!pendingOrder; }
+    function newRequestKey() {
+      if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+      return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
     }
 
     function draw() {
@@ -363,12 +396,15 @@
       document.querySelectorAll("[data-form-brand]").forEach((b) => b.classList.toggle("on", b.dataset.formBrand === adminBrand));
       const grid = document.getElementById("grid");
 grid.classList.add("flavors");
-grid.innerHTML = list.length
+grid.innerHTML = !catalogLoaded && catalogFailed
+  ? "<p class='hint'>Не удалось загрузить каталог.</p><button type='button' class='ghost' id='retryCatalog'>Повторить</button>"
+  : !catalogLoaded ? "<p class='hint'>Загрузка...</p>" : list.length
   ? list.map((p) => {
       const can = p.in_stock && Number(p.qty) > 0;
       return `<article class="pcard"><button type="button" class="pcard-open" data-open="${escapeHTML(p.id)}">${pic(p)}<strong>${escapeHTML(p.name)}</strong></button><div class="pcard-row"><span class="price">${Number(p.price).toFixed(2)} EUR</span><button type="button" class="flavor-plus" data-add="${escapeHTML(p.id)}" ${can ? "" : "disabled"}>+</button></div><span class="${can ? "stock-ok" : "stock-no"}">${escapeHTML(can ? "В наличии: " + p.qty : "Нет в наличии")}</span></article>`;
     }).join("")
-  : "<p class='hint'>Нет жидкостей с таким фильтром.</p>";
+    : "<p class='hint'>Нет жидкостей с таким фильтром.</p>";
+       if (catalogLoaded && catalogFailed) grid.insertAdjacentHTML("beforeend", "<p class='hint'>Не удалось обновить каталог.</p><button type='button' class='ghost' id='retryCatalog'>Повторить</button>");
       if (adminCity === "tubingen" && adminBrand === "hqd") adminBrand = "elfliq";
       const adminHqd = document.querySelector("[data-admin-brand='hqd']");
       if (adminHqd) adminHqd.style.display = adminCity === "tubingen" ? "none" : "";
@@ -398,7 +434,7 @@ if (orderNote && !rows.length) {
     <p class="hint">Оплата</p>
     <button type="button" class="ghost paybtn ${payment === "cash" ? "on" : ""}" data-pay="cash">Наличные</button>
     <button type="button" class="ghost paybtn ${payment === "bank" ? "on" : ""}" data-pay="bank">Банковский перевод</button>
-    <button type="button" class="buy" id="checkout">Оформить заказ</button>`;
+    <button type="button" class="buy" id="checkout" ${checkoutBusy ? "disabled" : ""}>${checkoutBusy ? "Отправляем..." : pendingOrder ? "Повторить запрос" : "Оформить заказ"}</button>`;
 }
       if (!opened) return;
       if (opened === "ad") {
@@ -429,7 +465,7 @@ if (opened === "elfliq" || opened === "chaser") {
   const bar = cartCount ? `<button type="button" class="cartgo" data-tab="cart">Корзина · ${cartCount}</button>` : "";
   document.getElementById("detailBox").innerHTML = `<div class="shot">${shot}</div><h1>${opened === "chaser" ? "Chaser Limited Edition" : "ElfLiq 30ML 50MG"}</h1><p class="stock-ok">В наличии</p><div class="chips">${chips}</div><div class="buyrow"><span class="price">${((opened === "chaser" ? 20 : 17) * (qty || 1)).toFixed(2)} EUR</span>${controls}</div>${bar}`;
   const add = document.getElementById("addCart");
-  if (add && can) add.onclick = () => { cart[p.id] = 1; draw(); };
+  if (add && can) add.onclick = () => { if (cartLocked()) return; cart[p.id] = 1; draw(); };
   return;
 }
 const p = products.find((x) => x.id === opened);
@@ -444,7 +480,7 @@ document.getElementById("detailBox").innerHTML = `
   <p class="stockline">${escapeHTML(can ? "В наличии: " + p.qty : "Нет в наличии")}</p>
   <button class="buy" id="addCart" ${can ? "" : "disabled"}>${can ? "Добавить в корзину" + (cart[p.id] ? " · " + cart[p.id] : "") : "Нет в наличии"}</button>`;
 const add = document.getElementById("addCart");
-if (add && can) add.onclick = () => {
+if (add && can) add.onclick = () => { if (cartLocked()) return;
   cart[p.id] = (cart[p.id] || 0) + 1;
   draw();
 };
@@ -527,24 +563,33 @@ if (add && can) add.onclick = () => {
   else window.location.href = link;
 }
 async function placeOrder() {
-  const items = Object.entries(cart).map(([id, qty]) => ({ id, qty }));
-  const res = await fetch(API + "/api/orders", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...initHeader },
-    body: JSON.stringify({ items, payment, city }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    alert(data.error || "Не оформилось");
-    return;
-  }
-  for (const key of Object.keys(cart)) delete cart[key];
-  payment = "";
-  orderNote = "Ваш заказ принят. Напишите менеджеру для места встречи и времени.";
-  await loadProducts();
-  draw();
-  show("cart");
-}
+   if (checkoutBusy) return;
+   if (!pendingOrder) {
+     const items = Object.entries(cart).map(([id, qty]) => ({ id, qty }));
+     if (!items.length || !payment) return;
+     pendingOrder = { items, payment, city, requestKey: newRequestKey() };
+   }
+   checkoutBusy = true; draw();
+   try {
+     const { res, data } = await fetchTimed(API + "/api/orders", {
+       method: "POST",
+       headers: { "content-type": "application/json", ...initHeader },
+       body: JSON.stringify(pendingOrder),
+     }, 15000);
+     if (!res.ok) {
+       if (res.status >= 400 && res.status < 500 && ![408,429].includes(res.status)) pendingOrder = null;
+       alert(data.error || "Не оформилось. Повторите запрос."); return;
+     }
+     if (!data || typeof data.id !== "string" || !data.id) throw Error("invalid response");
+     pendingOrder = null;
+     for (const key of Object.keys(cart)) delete cart[key];
+     payment = "";
+     orderNote = "Ваш заказ принят. Напишите менеджеру для места встречи и времени.";
+     draw(); show("cart"); loadProducts().then(draw);
+   } catch {
+     alert("Ответ не получен. Нажмите «Повторить запрос», чтобы проверить тот же заказ.");
+   } finally { checkoutBusy = false; draw(); }
+ }
     async function sendMail() {
   const field = document.getElementById("mailText");
   const msg = document.getElementById("mailMsg");
@@ -634,6 +679,8 @@ if (adLink) {
   else window.open(url, "_blank");
   return;
 }
+      if (e.target.closest("#retryCatalog")) { await loadProducts(); draw(); return; }
+      if (cartLocked() && e.target.closest("[data-city], [data-pay], [data-add], [data-minus], [data-plus], #addCart")) return;
       const cityBtn = e.target.closest("[data-city]");
       if (cityBtn) { city = cityBtn.dataset.city; draw(); }
       const catBtn = e.target.closest("[data-cat]");
@@ -674,7 +721,7 @@ if (addOne) {
       if (open) { opened = open.dataset.open; draw(); show("detail"); }
       if (e.target.id === "detail") { opened = ""; show("catalog"); }
       const tab = e.target.closest("[data-tab]");
-      if (tab) { show(tab.dataset.tab); if (tab.dataset.tab === "profile") loadProfile(); }
+      if (tab) { show(tab.dataset.tab); if (tab.dataset.tab === "profile") loadProfile(); if (tab.dataset.tab === "catalog" && catalogFailed) loadProducts().then(draw); }
       const adminBtn = e.target.closest("[data-admin]");
       if (adminBtn) showAdmin(adminBtn.dataset.admin);
       if (adminBtn && adminBtn.dataset.admin === "orders") loadOrders();
@@ -683,8 +730,8 @@ if (addOne) {
       const payBtn = e.target.closest("[data-pay]");
       if (payBtn) { payment = payBtn.dataset.pay; draw(); }
       if (e.target.closest("#checkout")) {
-  if (!payment) { alert("Выбери способ оплаты"); return; }
-  placeOrder();
+  if (!payment && !pendingOrder) { alert("Выбери способ оплаты"); return; }
+   await placeOrder();
 }
 const minus = e.target.closest("[data-minus]");
 if (minus) {
@@ -761,9 +808,8 @@ if (edit) {
       if (adminBtn) adminBtn.remove();
     }
     showAdmin("menu");
-    loadProducts().then(draw).catch(() => {
-      document.getElementById("grid").innerHTML = "<p class='hint'>База не ответила. Закрой магазин и открой снова.</p>";
-    });
+    draw();
+    loadProducts().then(draw);
   </script>
 </body>
 </html>
