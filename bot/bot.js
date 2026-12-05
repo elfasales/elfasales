@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { verifyTelegramUser } from "./telegram-auth.js";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -31,11 +31,12 @@ const pool = process.env.DATABASE_URL
     })
   : null;
 
-async function apiCall(method, body) {
+async function apiCall(method, body, timeout = 40000) {
   const res = await fetch(`${api}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json();
   if (!data.ok) throw new Error(data.description || method);
@@ -89,7 +90,12 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function readyDb() {
+let dbReady;
+function readyDb() {
+  if (!dbReady) dbReady = initializeDb().catch(e => { dbReady = undefined; throw e; });
+  return dbReady;
+}
+async function initializeDb() {
   if (!pool) throw new Error("Нет DATABASE_URL");
   await pool.query(`
     CREATE TABLE IF NOT EXISTS products (
@@ -117,6 +123,16 @@ async function readyDb() {
       total INT NOT NULL DEFAULT 0
     )
   `);
+  await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS request_key TEXT");
+  await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS request_hash TEXT");
+  await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS orders_user_request_key_uidx ON orders(user_id, request_key)");
+  await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'");
+  await pool.query("CREATE TABLE IF NOT EXISTS clients (user_id TEXT PRIMARY KEY, num INT NOT NULL)");
+  await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT false");
 }
 
 const server = createServer(async (req, res) => {
@@ -227,47 +243,64 @@ const server = createServer(async (req, res) => {
         send(res, 403, { error: "Открой магазин из бота" });
         return;
       }
+      await readyDb();
       const ban = await pool.query("SELECT blocked FROM clients WHERE user_id = $1", [String(customer.id)]);
-      if (ban.rows[0] && ban.rows[0].blocked) {
-        send(res, 403, { error: "Вы заблокированы" });
-        return;
-      }    
+      if (ban.rows[0]?.blocked) { send(res, 403, { error: "Вы заблокированы" }); return; }
       const body = await readBody(req);
       const payment = body.payment === "bank" ? "bank" : body.payment === "cash" ? "cash" : "";
-      if (!payment) {
-        send(res, 400, { error: "Выбери оплату" });
-        return;
+      if (!payment || !Array.isArray(body.items)) { send(res, 400, { error: "Проверь заказ и оплату" }); return; }
+      const requestKey = body.requestKey ?? null;
+      if (requestKey !== null && (typeof requestKey !== "string" || !/^[a-zA-Z0-9-]{16,80}$/.test(requestKey))) {
+        send(res, 400, { error: "Некорректный идентификатор запроса" }); return;
       }
-      await readyDb();
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT NOT NULL DEFAULT ''");
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
-      const lines = [];
-      let total = 0;
-      for (const raw of body.items || []) {
-        const qty = Number(raw.qty);
-        if (!qty) continue;
-        const found = await pool.query("SELECT id, name, price, qty, brand FROM products WHERE id = $1", [raw.id]);
-        const product = found.rows[0];
-        if (!product || Number(product.qty) < qty) {
-          send(res, 400, { error: "Не хватает: " + (product ? product.name : "товар") });
-          return;
-        }
-        const unit = Number(product.price) || (product.brand === "chaser" ? 20 : 17);
-lines.push({ id: product.id, name: product.name, qty, price: unit });
-total += unit * qty;
-      }
-      if (!lines.length) {
-        send(res, 400, { error: "Корзина пустая" });
-        return;
-      }
-      const id = "ES-" + randomUUID().slice(0, 6).toUpperCase();
+      const userId = String(customer.id);
+      const requestHash = requestKey ? createHash("sha256").update(JSON.stringify([body.city || "", payment, body.items])).digest("hex") : null;
       const userName = [customer.first_name, customer.last_name].filter(Boolean).join(" ");
       const username = customer.username || "";
-      await pool.query(
-        `INSERT INTO orders (id, user_id, user_name, username, city, items, total, payment)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [id, String(customer.id), userName, username, body.city || "", JSON.stringify(lines), total, payment],
-      );
+      const lines = [];
+      let total = 0;
+      const id = "ES-" + randomUUID().slice(0, 6).toUpperCase();
+      const db = await pool.connect();
+      try {
+        await db.query("BEGIN");
+        if (requestKey) {
+          await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify([userId, requestKey])]);
+          const old = await db.query("SELECT id, request_hash FROM orders WHERE user_id=$1 AND request_key=$2", [userId, requestKey]);
+          if (old.rows.length) {
+            await db.query("COMMIT");
+            if (old.rows[0].request_hash !== requestHash) send(res, 409, { error: "Запрос уже использован для другого заказа" });
+            else send(res, 200, { id: old.rows[0].id });
+            return;
+          }
+        }
+        const seen = new Set();
+        for (const raw of body.items) {
+          const qty = Number(raw?.qty);
+          if (!Number.isSafeInteger(qty) || qty <= 0 || typeof raw?.id !== "string" || seen.has(raw.id)) {
+            await db.query("ROLLBACK"); send(res, 400, { error: "Некорректное количество" }); return;
+          }
+          seen.add(raw.id);
+          const found = await db.query("SELECT id, name, price, qty, brand FROM products WHERE id = $1", [raw.id]);
+          const product = found.rows[0];
+          if (!product || Number(product.qty) < qty) {
+            await db.query("ROLLBACK"); send(res, 400, { error: "Не хватает: " + (product ? product.name : "товар") }); return;
+          }
+          const unit = Number(product.price) || (product.brand === "chaser" ? 20 : 17);
+          lines.push({ id: product.id, name: product.name, qty, price: unit });
+          total += unit * qty;
+        }
+        if (!lines.length) { await db.query("ROLLBACK"); send(res, 400, { error: "Корзина пустая" }); return; }
+        await db.query(
+          `INSERT INTO orders (id, user_id, user_name, username, city, items, total, payment, request_key, request_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [id, userId, userName, username, body.city || "", JSON.stringify(lines), total, payment, requestKey, requestHash]
+        );
+        await db.query("COMMIT");
+      } catch (e) {
+        try { await db.query("ROLLBACK"); } catch {}
+        throw e;
+      } finally { db.release(); }
+
           const cityLabel = body.city === "tubingen" ? "Tübingen" : "Reutlingen";
 const payLabel = payment === "bank" ? "Банковский перевод" : "Наличные";
 const goods = lines.map((line) => line.name + " — " + line.qty + " шт.").join("\n");
@@ -288,7 +321,7 @@ const note = [
   goods,
 ].join("\n");
 try {
-  await apiCall("sendMessage", { chat_id: ADMIN_ID, text: note, parse_mode: "HTML" });
+  await apiCall("sendMessage", { chat_id: ADMIN_ID, text: note, parse_mode: "HTML" }, 5000);
 } catch (err) {
   console.log("Уведомление:", safeErrorCode(err));
 }
@@ -301,9 +334,6 @@ try {
         return;
       }
       await readyDb();
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT NOT NULL DEFAULT ''");
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'");
       const { rows } = await pool.query(
         "SELECT id, created_at, user_id, user_name, username, city, items, total, payment, status FROM orders ORDER BY created_at DESC",
       );
@@ -322,7 +352,6 @@ try {
         return;
       }
       await readyDb();
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'");
       const found = await pool.query("SELECT id, user_id, items, status FROM orders WHERE id = $1", [body.id]);
       const order = found.rows[0];
       if (!order) {
@@ -371,13 +400,7 @@ if (!Array.isArray(items)) items = [];
         return;
       }
             await readyDb();
-      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'");
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS clients (
-          user_id TEXT PRIMARY KEY,
-          num INT NOT NULL
-        )
-      `);
+      
       const existing = await pool.query("SELECT num FROM clients WHERE user_id = $1", [String(customer.id)]);
       let num = existing.rows[0] && existing.rows[0].num;
       if (!num) {
@@ -385,7 +408,6 @@ if (!Array.isArray(items)) items = [];
         num = next.rows[0].n;
         await pool.query("INSERT INTO clients (user_id, num) VALUES ($1, $2)", [String(customer.id), num]);
       }
-        await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT NOT NULL DEFAULT ''");
 const { rows } = await pool.query(
   "SELECT id, created_at, city, items, total, payment, status FROM orders WHERE user_id = $1 ORDER BY created_at DESC",
   [String(customer.id)],
@@ -399,10 +421,6 @@ send(res, 200, { code: "ELS-" + num, orders: rows });
         return;
       }
       await readyDb();
-      await pool.query("CREATE TABLE IF NOT EXISTS clients (user_id TEXT PRIMARY KEY, num INT NOT NULL)");
-      await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''");
-      await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
-      await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT false");
       const { rows } = await pool.query("SELECT user_id, num, name, username, blocked FROM clients ORDER BY num");
       send(res, 200, rows);
       return;
@@ -478,10 +496,6 @@ while (true) {
       let blocked = false;
       try {
         await readyDb();
-        await pool.query("CREATE TABLE IF NOT EXISTS clients (user_id TEXT PRIMARY KEY, num INT NOT NULL)");
-        await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''");
-        await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''");
-        await pool.query("ALTER TABLE clients ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT false");
         const existing = await pool.query("SELECT blocked FROM clients WHERE user_id = $1", [userId]);
         if (existing.rows[0]) {
           blocked = Boolean(existing.rows[0].blocked);
