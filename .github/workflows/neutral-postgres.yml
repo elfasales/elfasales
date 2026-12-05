@@ -1,0 +1,73 @@
+name: Neutral PostgreSQL lab
+on:
+  push:
+    branches:
+      - lab/neutral-stability
+    paths:
+      - '.github/workflows/neutral-postgres.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: local-ci-fixture-only
+          POSTGRES_DB: lab
+        options: >-
+          --health-cmd "pg_isready -U lab -d lab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check isolated PostgreSQL concurrency and data integrity
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg() { docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At -U lab -d lab "$@"; }
+          pg <<'SQL'
+          CREATE TABLE fixture_items (id text PRIMARY KEY);
+          INSERT INTO fixture_items VALUES ('notebook'), ('pencil');
+          CREATE TABLE fixture_records (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            actor text NOT NULL,
+            request_key text NOT NULL,
+            item text NOT NULL REFERENCES fixture_items(id),
+            UNIQUE (actor, request_key)
+          );
+          SQL
+          add_record() {
+            pg -c "INSERT INTO fixture_records(actor,request_key,item) VALUES ('test-actor','test-repeat','notebook') ON CONFLICT (actor,request_key) DO NOTHING;"
+            pg -c "SELECT id FROM fixture_records WHERE actor='test-actor' AND request_key='test-repeat';" | tail -1
+          }
+          add_record > /tmp/neutral-1 & p1=$!
+          add_record > /tmp/neutral-2 & p2=$!
+          add_record > /tmp/neutral-3 & p3=$!
+          wait "$p1"; wait "$p2"; wait "$p3"
+          test "$(pg -c 'SELECT count(*) FROM fixture_records;')" = 1
+          test "$(tail -1 /tmp/neutral-1)" = "$(tail -1 /tmp/neutral-2)"
+          test "$(tail -1 /tmp/neutral-1)" = "$(tail -1 /tmp/neutral-3)"
+          echo 'PASS: independent concurrent PostgreSQL sessions retain one record'
+          add_record > /tmp/neutral-retry
+          test "$(tail -1 /tmp/neutral-1)" = "$(tail -1 /tmp/neutral-retry)"
+          test "$(pg -c 'SELECT count(*) FROM fixture_records;')" = 1
+          echo 'PASS: replay after committed write retains the original ID'
+          pg -c "INSERT INTO fixture_records(actor,request_key,item) VALUES ('test-actor','test-new','pencil');"
+          test "$(pg -c 'SELECT count(*) FROM fixture_records;')" = 2
+          echo 'PASS: independent fixture records are retained'
+          pg -c "BEGIN; INSERT INTO fixture_records(actor,request_key,item) VALUES ('test-actor','test-rollback','pencil'); ROLLBACK;"
+          test "$(pg -c 'SELECT count(*) FROM fixture_records;')" = 2
+          echo 'PASS: rollback leaves existing data unchanged'
+          if pg -c "INSERT INTO fixture_records(actor,request_key,item) VALUES ('test-actor','test-invalid','not-a-fixture');"; then
+            echo 'FAIL: unknown fixture accepted'; exit 1
+          fi
+          test "$(pg -c 'SELECT count(*) FROM fixture_records;')" = 2
+          echo 'PASS: invalid reference rejected'
+          test "$(pg -c 'SHOW server_version_num;' | cut -c1-2)" = 18
+          echo 'PASS: PostgreSQL 18 verified'
