@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - fix/orders-catalog
+      - perf/catalog-loading
     paths:
       - 'bot/**'
       - 'index.html'

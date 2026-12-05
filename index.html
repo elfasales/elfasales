@@ -342,9 +342,10 @@
       })[char]);
     }
     function cityName(id) { return id === "tubingen" ? "Tübingen" : "Reutlingen"; }
-    function pic(p) {
-      return p.photo
-        ? `<img src="${escapeHTML(p.photo)}" alt="">`
+    function pic(p, lazy = false) {
+      const src = typeof p.photo === "string" && p.photo.startsWith("/api/product-photo?") ? API + p.photo : p.photo;
+      return src
+        ? `<img src="${escapeHTML(src)}" alt=""${lazy ? ' loading="lazy" decoding="async"' : ' decoding="async"'}>`
         : `<img alt="" style="background:#243246">`;
     }
 
@@ -362,7 +363,7 @@
       productsFlight = (async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            const { res, data } = await fetchTimed(API + "/api/products");
+            const { res, data } = await fetchTimed(API + "/api/products?view=compact");
             if (!res.ok) {
               const err = Error("api"); err.permanent = res.status < 500 && res.status !== 429; throw err;
             }
@@ -401,7 +402,7 @@ grid.innerHTML = !catalogLoaded && catalogFailed
   : !catalogLoaded ? "<p class='hint'>Загрузка...</p>" : list.length
   ? list.map((p) => {
       const can = p.in_stock && Number(p.qty) > 0;
-      return `<article class="pcard"><button type="button" class="pcard-open" data-open="${escapeHTML(p.id)}">${pic(p)}<strong>${escapeHTML(p.name)}</strong></button><div class="pcard-row"><span class="price">${Number(p.price).toFixed(2)} EUR</span><button type="button" class="flavor-plus" data-add="${escapeHTML(p.id)}" ${can ? "" : "disabled"}>+</button></div><span class="${can ? "stock-ok" : "stock-no"}">${escapeHTML(can ? "В наличии: " + p.qty : "Нет в наличии")}</span></article>`;
+      return `<article class="pcard"><button type="button" class="pcard-open" data-open="${escapeHTML(p.id)}">${pic(p, true)}<strong>${escapeHTML(p.name)}</strong></button><div class="pcard-row"><span class="price">${Number(p.price).toFixed(2)} EUR</span><button type="button" class="flavor-plus" data-add="${escapeHTML(p.id)}" ${can ? "" : "disabled"}>+</button></div><span class="${can ? "stock-ok" : "stock-no"}">${escapeHTML(can ? "В наличии: " + p.qty : "Нет в наличии")}</span></article>`;
     }).join("")
     : "<p class='hint'>Нет жидкостей с таким фильтром.</p>";
        if (catalogLoaded && catalogFailed) grid.insertAdjacentHTML("beforeend", "<p class='hint'>Не удалось обновить каталог.</p><button type='button' class='ghost' id='retryCatalog'>Повторить</button>");

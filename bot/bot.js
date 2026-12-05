@@ -148,10 +148,47 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/api/products") {
       await readyDb();
+      if (url.searchParams.get("view") === "compact") {
+        // Keep legacy clients compatible. Only the compact view separates stored raster images.
+        const { rows } = await pool.query(`
+          SELECT id, city, name, mg, ml, description, qty, in_stock, price, brand,
+                 CASE WHEN photo ~* '^data:image/(jpeg|png|gif|webp);base64,' THEN '' ELSE photo END AS photo,
+                 CASE WHEN photo ~* '^data:image/(jpeg|png|gif|webp);base64,' THEN md5(photo) ELSE NULL END AS photo_version
+          FROM products ORDER BY name
+        `);
+        send(res, 200, rows.map(({ photo_version, ...row }) => ({
+          ...row,
+          photo: photo_version
+            ? "/api/product-photo?id=" + encodeURIComponent(row.id) + "&v=" + photo_version
+            : row.photo,
+        })));
+        return;
+      }
       const { rows } = await pool.query(
          "SELECT id, city, name, mg, ml, description, qty, in_stock, photo, price, brand FROM products ORDER BY name",
       );
       send(res, 200, rows);
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/product-photo") {
+      const id = url.searchParams.get("id"), version = url.searchParams.get("v");
+      if (!id || id.length > 200 || !/^[a-f0-9]{32}$/.test(version || "")) {
+        send(res, 400, { error: "Некорректный запрос фото" }); return;
+      }
+      await readyDb();
+      const { rows } = await pool.query("SELECT photo FROM products WHERE id=$1 AND md5(photo)=$2", [id, version]);
+      const match = rows[0]?.photo?.match(/^data:image\/(jpeg|png|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i);
+      if (!match) { send(res, 404, { error: "Фото не найдено" }); return; }
+      const image = Buffer.from(match[2], "base64");
+      if (!image.length || image.length > 6000000) { send(res, 404, { error: "Фото не найдено" }); return; }
+      res.writeHead(200, {
+        "content-type": "image/" + match[1].toLowerCase(),
+        "content-length": image.length,
+        "cache-control": "public, max-age=86400, immutable",
+        "x-content-type-options": "nosniff",
+        "access-control-allow-origin": "*",
+      });
+      res.end(image);
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/products") {

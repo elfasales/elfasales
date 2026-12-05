@@ -51,6 +51,36 @@ test("original application with isolated PostgreSQL and mocked Telegram",async t
     await t.test("catalog serves synthetic item",async()=>{
       const rows=await(await fetch(base+"/api/products")).json();assert.equal(rows.length,1);assert.equal(rows[0].id,"notebook");
     });
+    await t.test("compact catalog separates image bytes without changing product metadata",async()=>{
+      const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=","base64");
+      // Synthetic large raster payload; byte roundtrip only, not a browser image benchmark.
+      const bytes=Buffer.concat([png,Buffer.alloc(262144,1)]);
+      const photo="data:image/png;base64,"+bytes.toString("base64");
+      await pool.query("UPDATE products SET photo=$1 WHERE id='notebook'",[photo]);
+      const legacy=await(await fetch(base+"/api/products")).text();
+      const compact=await(await fetch(base+"/api/products?view=compact")).text();
+      const before=JSON.parse(legacy)[0], after=JSON.parse(compact)[0];
+      assert.equal(before.photo,photo);
+      assert.match(after.photo,/^\/api\/product-photo\?id=notebook&v=[a-f0-9]{32}$/);
+      assert.deepEqual({...before,photo:null},{...after,photo:null});
+      assert.ok(Buffer.byteLength(compact)<Buffer.byteLength(legacy)/100);
+      console.log("fixture catalog bytes: legacy="+Buffer.byteLength(legacy)+" compact="+Buffer.byteLength(compact));
+      const image=await fetch(base+after.photo);
+      assert.equal(image.status,200);assert.equal(image.headers.get("content-type"),"image/png");
+      assert.match(image.headers.get("cache-control"),/max-age=86400/);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()),bytes);
+      await pool.query("UPDATE products SET photo=$1 WHERE id='notebook'",["data:image/png;base64,"+png.toString("base64")]);
+      const changed=(await(await fetch(base+"/api/products?view=compact")).json())[0];
+      assert.notEqual(changed.photo,after.photo);
+      assert.equal((await fetch(base+after.photo)).status,404);
+      assert.deepEqual(Buffer.from(await(await fetch(base+changed.photo)).arrayBuffer()),png);
+      assert.equal((await fetch(base+"/api/product-photo?id=notebook&v=bad")).status,400);
+      for(const value of ["","https://example.invalid/photo.jpg"]){
+        await pool.query("UPDATE products SET photo=$1 WHERE id='notebook'",[value]);
+        assert.equal((await(await fetch(base+"/api/products?view=compact")).json())[0].photo,value);
+      }
+      await pool.query("UPDATE products SET photo='' WHERE id='notebook'");
+    });
     await t.test("three parallel authenticated HTTP submissions create one order",async()=>{
       const replies=await Promise.all([post(101,payload),post(101,payload),post(101,payload)]);
       assert.ok(replies.every(r=>r.status===200));const ids=await Promise.all(replies.map(async r=>(await r.json()).id));
@@ -80,7 +110,7 @@ test("original application with isolated PostgreSQL and mocked Telegram",async t
       const checkout=script.slice(script.indexOf("async function placeOrder()"),script.indexOf("async function sendMail()"));
       const calls=[];let failures=1,posts=0;
       const ctx={AbortController,setTimeout:(fn,ms)=>setTimeout(fn,ms<1000?0:ms),clearTimeout,crypto:{randomUUID},alert:()=>{},draw:()=>{},show:()=>{},
-        fetch:async(path,opts)=>{if(path.endsWith("/api/products")){if(failures-->0)return {ok:false,status:503,json:async()=>({})};return ok([{id:"notebook",name:"Notebook"}]);}
+        fetch:async(path,opts)=>{if(path.endsWith("/api/products?view=compact")){if(failures-->0)return {ok:false,status:503,json:async()=>({})};return ok([{id:"notebook",name:"Notebook"}]);}
           if(path.endsWith("/api/orders")){calls.push(JSON.parse(opts.body));posts++;if(posts===1)throw Error("lost");return ok({id:"TEST"});}throw Error("unexpected");}};
       const api=runInNewContext('const API="fixture";let products=[],catalogLoaded=false,catalogFailed=false,productsFlight=null,checkoutBusy=false,pendingOrder=null;const cart={notebook:1};let payment="cash",city="reutlingen",orderNote="";const initHeader={};'+helpers+checkout+';({loadProducts,placeOrder,state:()=>({products,catalogFailed,checkoutBusy,pendingOrder,cart,orderNote})})',ctx);
       assert.equal(await api.loadProducts(),true);assert.equal(api.state().products.length,1);
