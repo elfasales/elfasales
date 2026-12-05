@@ -70,9 +70,18 @@ function readBody(req) {
   });
 }
 
+function safeErrorCode(err) {
+  const code = err?.cause?.code ?? err?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code)
+    ? code
+    : "INTERNAL_ERROR";
+}
+
 function send(res, status, body) {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
     "access-control-allow-origin": "*",
     "access-control-allow-headers": "content-type, x-telegram-init",
     "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
@@ -281,7 +290,7 @@ const note = [
 try {
   await apiCall("sendMessage", { chat_id: ADMIN_ID, text: note, parse_mode: "HTML" });
 } catch (err) {
-  console.log("Уведомление:", err instanceof Error ? err.message : err);
+  console.log("Уведомление:", safeErrorCode(err));
 }
       send(res, 200, { id });
       return;
@@ -340,7 +349,7 @@ if (!Array.isArray(items)) items = [];
       try {
         await apiCall("sendMessage", { chat_id: order.user_id, text });
       } catch (err) {
-        console.log("Сообщение:", err instanceof Error ? err.message : err);
+        console.log("Сообщение:", safeErrorCode(err));
       }
       send(res, 200, { ok: true });
       return;
@@ -444,7 +453,7 @@ send(res, 200, { code: "ELS-" + num, orders: rows });
 }
     send(res, 404, { error: "Нет такого адреса" });
   } catch (err) {
-    const errorCode = typeof err?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(err.code) ? err.code : "INTERNAL_ERROR";
+    const errorCode = safeErrorCode(err);
     console.log("API error:", errorCode);
     send(res, 500, { error: "Внутренняя ошибка сервера" });
   }
@@ -485,7 +494,7 @@ while (true) {
           );
         }
       } catch (err) {
-        console.log("Клиент:", err instanceof Error ? err.message : err);
+        console.log("Клиент:", safeErrorCode(err));
       }
       if (blocked) {
         await apiCall("sendMessage", { chat_id: chatId, text: "Вы заблокированы. Магазин недоступен." });
@@ -502,7 +511,7 @@ while (true) {
       });
     }
   } catch (err) {
-    console.log("Ошибка:", err instanceof Error ? err.message : err);
+    console.log("Ошибка:", safeErrorCode(err));
     await new Promise((r) => setTimeout(r, 3000));
   }
 }
