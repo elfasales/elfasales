@@ -1,4 +1,5 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { verifyTelegramUser } from "./telegram-auth.js";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import pg from "pg";
@@ -42,24 +43,7 @@ async function apiCall(method, body) {
 }
 
 function isAdmin(initData) {
-  if (!initData) return false;
-  const params = new URLSearchParams(initData);
-  const hash = params.get("hash");
-  if (!hash) return false;
-  const pairs = [];
-  for (const [key, value] of params.entries()) {
-    if (key !== "hash") pairs.push(`${key}=${value}`);
-  }
-  pairs.sort();
-  const secret = createHmac("sha256", "WebAppData").update(token).digest();
-  const check = createHmac("sha256", secret).update(pairs.join("\n")).digest("hex");
-  if (check !== hash) return false;
-  try {
-    const user = JSON.parse(params.get("user") || "{}");
-    return Number(user.id) === ADMIN_ID;
-  } catch {
-    return false;
-  }
+  return verifyTelegramUser(initData, token)?.id === ADMIN_ID;
 }
 
 function readBody(req) {
@@ -229,22 +213,7 @@ const server = createServer(async (req, res) => {
       return;
     }
         if (req.method === "POST" && url.pathname === "/api/orders") {
-      const initData = String(req.headers["x-telegram-init"] || "");
-      const params = new URLSearchParams(initData);
-      const hash = params.get("hash");
-      let customer = null;
-      if (hash) {
-        const pairs = [];
-        for (const [key, value] of params.entries()) {
-          if (key !== "hash") pairs.push(`${key}=${value}`);
-        }
-        pairs.sort();
-        const secret = createHmac("sha256", "WebAppData").update(token).digest();
-        const check = createHmac("sha256", secret).update(pairs.join("\n")).digest("hex");
-        if (check === hash) {
-          try { customer = JSON.parse(params.get("user") || "null"); } catch { customer = null; }
-        }
-      }
+      const customer = verifyTelegramUser(req.headers["x-telegram-init"], token);
       if (!customer || !customer.id) {
         send(res, 403, { error: "Открой магазин из бота" });
         return;
@@ -387,22 +356,7 @@ if (!Array.isArray(items)) items = [];
       return;
     }
         if (req.method === "GET" && url.pathname === "/api/my-orders") {
-      const initData = String(req.headers["x-telegram-init"] || "");
-      const params = new URLSearchParams(initData);
-      const hash = params.get("hash");
-      let customer = null;
-      if (hash) {
-        const pairs = [];
-        for (const [key, value] of params.entries()) {
-          if (key !== "hash") pairs.push(`${key}=${value}`);
-        }
-        pairs.sort();
-        const secret = createHmac("sha256", "WebAppData").update(token).digest();
-        const check = createHmac("sha256", secret).update(pairs.join("\n")).digest("hex");
-        if (check === hash) {
-          try { customer = JSON.parse(params.get("user") || "null"); } catch { customer = null; }
-        }
-      }
+      const customer = verifyTelegramUser(req.headers["x-telegram-init"], token);
       if (!customer || !customer.id) {
         send(res, 403, { error: "Открой магазин из бота" });
         return;
@@ -490,8 +444,9 @@ send(res, 200, { code: "ELS-" + num, orders: rows });
 }
     send(res, 404, { error: "Нет такого адреса" });
   } catch (err) {
-    console.log("API:", err instanceof Error ? err.message : err);
-    send(res, 500, { error: err instanceof Error ? err.message : "Ошибка базы" });
+    const errorCode = typeof err?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(err.code) ? err.code : "INTERNAL_ERROR";
+    console.log("API error:", errorCode);
+    send(res, 500, { error: "Внутренняя ошибка сервера" });
   }
 });
 
