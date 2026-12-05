@@ -1,0 +1,41 @@
+name: Neutral PostgreSQL HTTP integration
+on:
+  push:
+    branches:
+      - lab/neutral-stability
+    paths:
+      - 'postgres-lab/**'
+      - '.github/workflows/neutral-http-postgres.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: local-ci-fixture-only
+          POSTGRES_DB: lab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lab -d lab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install fixture dependency
+        working-directory: postgres-lab
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Test loopback HTTP and UI against disposable PostgreSQL
+        working-directory: postgres-lab
+        env:
+          NEUTRAL_LAB_DATABASE_URL: postgresql://lab:local-ci-fixture-only@127.0.0.1:5432/lab
+        run: node --test integration.test.mjs
