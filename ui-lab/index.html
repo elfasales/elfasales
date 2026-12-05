@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Тестовый каталог канцтоваров</title>
+<h1>Тестовый каталог</h1><p>Локальный стенд, без оплаты и настоящих заказов.</p>
+<p id="status" role="status" aria-live="polite"></p><button id="reload">Обновить</button><ul id="catalog"></ul>
+<button id="record" disabled>Создать тестовую запись</button><p id="result" role="status"></p>
+<script>
+const status = document.querySelector('#status'), list = document.querySelector('#catalog'), reload = document.querySelector('#reload'), record = document.querySelector('#record'), result = document.querySelector('#result');
+let loading = false, writing = false, selected = null, pending = null;
+const fixtures = new Set(['notebook','pencil']);
+function buttons() { reload.disabled = loading; record.disabled = writing || !selected; }
+async function load() {
+  if (loading) return;
+  loading = true; buttons(); status.textContent = 'Загрузка…';
+  try {
+    for (let i=0; i<3; i++) {
+      try {
+        const res = await fetch('/fixture-catalog', {signal: AbortSignal.timeout(1500)});
+        if (!res.ok) { const e = Error('HTTP '+res.status); e.permanent = ![502,503,504].includes(res.status); throw e; }
+        const rows = await res.json();
+        if (!Array.isArray(rows) || rows.some(r => !fixtures.has(r?.id) || typeof r.name !== 'string')) { const e = Error('Invalid fixture'); e.permanent = true; throw e; }
+        list.replaceChildren();
+        for (const row of rows) { const li=document.createElement('li'), b=document.createElement('button'); b.textContent=row.name; b.onclick=()=>{if (!pending) {selected=row.id; result.textContent='Выбрано: '+row.name; buttons();}}; li.append(b); list.append(li); }
+        if (!pending) selected = rows.some(r=>r.id===selected) ? selected : null;
+        status.textContent = rows.length ? 'Каталог загружен' : 'Каталог пуст'; return;
+      } catch (e) { if (e.permanent || i===2) throw e; }
+    }
+  } catch { status.textContent='Не удалось загрузить. Нажмите «Обновить».'; }
+  finally { loading=false; buttons(); }
+}
+record.onclick=async()=>{
+  if (writing || !selected) return;
+  writing=true; buttons();
+  pending ??= {key:'test-'+crypto.randomUUID(), item:selected};
+  try {
+    const r=await fetch('/demo-record',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(pending),signal:AbortSignal.timeout(1500)});
+    if (!r.ok) throw Error('HTTP '+r.status);
+    const data=await r.json(); if (!Number.isSafeInteger(data.id)) throw Error('Invalid ID');
+    pending=null; selected=null; result.textContent='Тестовая запись №'+data.id;
+  } catch { result.textContent='Ответ не получен. Повторите тестовую запись.'; }
+  finally { writing=false; buttons(); }
+};
+reload.onclick=load; load();
+</script></html>
